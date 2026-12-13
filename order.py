@@ -358,6 +358,142 @@ def service_lines(d):
     return out[:10]
 
 
+# ── 服务详情 / 续期（Paymenter 的 "Renew in N Days" 是到窗口才解锁的倒计时） ──
+
+SERVICE_HREF_JS = r"""
+var seen = {};
+[...document.querySelectorAll('a[href]')].forEach(function(a){
+  var m = (a.getAttribute('href')||'').match(/\/services\/(\d+)/);
+  if (m) seen[m[1]] = true;
+});
+return JSON.stringify(Object.keys(seen));
+"""
+
+DETAIL_JS = r"""
+var t = ((document.querySelector('main')||document.body).innerText||'');
+var renewEl = [...document.querySelectorAll('a,button')].find(function(e){ return /renew/i.test(e.innerText||''); });
+return JSON.stringify({
+  url: location.href,
+  txt: t.replace(/\n{2,}/g,'\n').slice(0,900),
+  renews: (t.match(/Renews on:\s*\n?\s*([^\n]+)/) || [])[1] || null,
+  status: (t.match(/Status:\s*\n?\s*([^\n]+)/) || [])[1] || null,
+  renewLabel: renewEl ? (renewEl.innerText||'').replace(/\s+/g,' ').trim() : null,
+  renewHref: renewEl ? (renewEl.getAttribute('href')||'') : null
+});
+"""
+
+FIND_RENEW = ("[...document.querySelectorAll('a,button')]"
+              ".find(function(e){ return /renew/i.test(e.innerText||''); })")
+FIND_CONFIRM = ("[...document.querySelectorAll('button,a')]"
+                ".find(function(e){ var t=(e.innerText||'').replace(/\\s+/g,' ').trim();"
+                " return /^(renew|confirm|yes|renew now|proceed|continue|order now)$/i.test(t)"
+                " && !/renew in/i.test(t); })")
+
+RENEW_WINDOW_DAYS = 16      # 距到期 ≤ 这么多天才动手（"Renew in 14 Days" 到窗口才解锁）
+RENEW_URGENT_DAYS = 3       # 剩这么少还续不上 → 告警
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
+
+
+def parse_date(s):
+    if not s:
+        return None
+    s = s.strip()
+    m = re.match(r"^([A-Za-z]{3})[a-z]*\s+(\d{1,2}),\s*(\d{4})$", s)
+    if m and m.group(1).title() in _MONTHS:
+        return datetime(int(m.group(3)), _MONTHS[m.group(1).title()], int(m.group(2))).date()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    return None
+
+
+def service_ids(d):
+    jsnav(d, SERVICES_URL)
+    try:
+        return json.loads(d.execute_script(SERVICE_HREF_JS) or "[]")
+    except Exception:
+        return []
+
+
+def service_due_dates(d):
+    """[(sid, 'Renews on', 剩余天数), ...]"""
+    out = []
+    for sid in service_ids(d):
+        jsnav(d, "%s/%s" % (SERVICES_URL, sid))
+        time.sleep(2)
+        st = json.loads(d.execute_script(DETAIL_JS) or "{}")
+        due = parse_date(st.get("renews"))
+        days = (due - datetime.now(BJ).date()).days if due else None
+        out.append((sid, st.get("renews"), days))
+    return out
+
+
+def renew_services():
+    """到窗口就点续期。返回 (changed_list, note, shot)。
+
+    纪律：只有「真的续上了」才报；窗口没开（点了没反应）静默；剩 ≤3 天还续不上才告警。
+    """
+    d = _driver()
+    try:
+        ok, info = login(d)
+        if not ok:
+            return [], "登录失败: %s" % info, ""
+        ids = service_ids(d)
+        log("services:", ids)
+        if not ids:
+            return [], "没有服务", ""
+        changed, notes, urgent = [], [], []
+        for sid in ids:
+            jsnav(d, "%s/%s" % (SERVICES_URL, sid))
+            time.sleep(2)
+            st = json.loads(d.execute_script(DETAIL_JS) or "{}")
+            due = parse_date(st.get("renews"))
+            days = (due - datetime.now(BJ).date()).days if due else None
+            log("service", sid, "due", st.get("renews"), "days", days,
+                "status", st.get("status"), "label", st.get("renewLabel"))
+            if st.get("status") and st["status"].strip().lower() != "active":
+                urgent.append("#%s 状态=%s" % (sid, st["status"]))
+            if days is None:
+                notes.append("#%s 读不到到期日" % sid)
+                continue
+            if days > RENEW_WINDOW_DAYS:
+                notes.append("#%s 剩 %d 天，未到窗口" % (sid, days))
+                continue
+            before = st.get("renews")
+            mouse_click_finder(d, FIND_RENEW, "renew#%s" % sid)
+            time.sleep(5)
+            if d.execute_script("return !!( " + FIND_CONFIRM + " );"):
+                mouse_click_finder(d, FIND_CONFIRM, "confirm")
+                time.sleep(6)
+            jsnav(d, "%s/%s" % (SERVICES_URL, sid))
+            time.sleep(3)
+            st2 = json.loads(d.execute_script(DETAIL_JS) or "{}")
+            after = st2.get("renews")
+            if after and after != before:
+                changed.append("#%s %s → %s" % (sid, before, after))
+            else:
+                notes.append("#%s 点后续期日未变（仍 %s，剩 %d 天，label=%s）"
+                             % (sid, after, days, st2.get("renewLabel")))
+                if days <= RENEW_URGENT_DAYS:
+                    urgent.append("#%s 剩 %d 天仍续不上" % (sid, days))
+                    try:
+                        d.save_screenshot(SHOT)
+                    except Exception:
+                        pass
+        if changed:
+            return changed, "已续期：" + "；".join(changed), ""
+        if urgent:
+            return [], "⚠️ " + "；".join(urgent), SHOT
+        return [], "；".join(notes)[:300], ""
+    finally:
+        try:
+            d.quit()
+        except Exception:
+            pass
+
+
 def clear_cart(d):
     """Checkout 前清空购物车，避免重复条目叠成多份。"""
     jsnav(d, CART_URL)
@@ -454,6 +590,13 @@ def build_report():
                 lines.append("· 账号：✅ 登录 OK，/services 共 %d 项" % len(svc))
                 for s in svc[:6]:
                     lines.append("   - %s" % s[:60])
+                try:
+                    dues = service_due_dates(d)
+                    if dues:
+                        lines.append("· 续期：" + " / ".join(
+                            "#%s %s（剩 %s 天）" % (sid, d_, dd) for sid, d_, dd in dues[:4]))
+                except Exception as exc:
+                    lines.append("· 续期：读不到（%s）" % str(exc)[:80])
             else:
                 lines.append("· 账号：❌ %s" % info)
         finally:
@@ -475,18 +618,40 @@ def main():
         log("FATAL: GUPPY_EMAIL / GUPPY_PASSWORD 未配置")
         return 2
 
+    now_bj = datetime.now(BJ)
     do_report = (SOURCE == "report") or (SOURCE == "cron" and report_day())
+    do_renew = (SOURCE == "renew") or (SOURCE == "cron" and now_bj.hour == REPORT_HOUR_BJ)
     in_stock, note = stock_state()
-    log("stock:", in_stock, "|", note, "| report:", do_report)
+    log("stock:", in_stock, "|", note, "| report:", do_report, "| renew:", do_renew)
+
+    if SOURCE == "renew":
+        changed, rnote, shot = renew_services()
+        if changed:
+            tg("✅ GuppyNodes 续期成功 | %s | %s" % (rnote[:240], REPO_URL))
+        elif rnote.startswith("⚠️"):
+            tg("❌ GuppyNodes 续期告警 | %s | 截图:%s | %s" % (rnote[:300], shot or "-", REPO_URL))
+        else:
+            log("renew: nothing to do ->", rnote)
+            tg("ℹ️ GuppyNodes 续期腿 | %s | %s" % (rnote[:240], REPO_URL))
+        return 0
 
     if in_stock is False:
+        if do_renew:
+            changed, rnote, shot = renew_services()
+            if changed:
+                tg("✅ GuppyNodes 续期成功 | %s | %s" % (rnote[:240], REPO_URL))
+            elif rnote.startswith("⚠️"):
+                tg("❌ GuppyNodes 续期告警 | %s | 截图:%s | %s" % (rnote[:300], shot or "-", REPO_URL))
+            else:
+                log("renew: nothing to do ->", rnote)
         if do_report:
-            log("no stock -> report only")
+            log("no stock -> report")
             tg(build_report())
-        elif SOURCE == "manual":
-            tg("ℹ️ GuppyNodes | 仍无货（%s）| 来源:%s | %s" % (note, SOURCE, REPO_URL))
-        else:
-            log("no stock -> silent")
+        elif not do_renew:
+            if SOURCE == "manual":
+                tg("ℹ️ GuppyNodes | 仍无货（%s）| 来源:%s | %s" % (note, SOURCE, REPO_URL))
+            else:
+                log("no stock -> silent")
         return 0
 
     if in_stock is None:

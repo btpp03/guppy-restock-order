@@ -8,13 +8,17 @@ GuppyNodes 免费 **Guppy Tier (Free)** 补货监控 —— 没货静默，有�
 
 ## 它怎么干
 
-三条腿：
+四条腿：
 
 1. **纯 HTTP 探库存**：不登录、不起浏览器，页面出现 `out of stock` 就静默退出。
 2. **有货才拉起浏览器**：SeleniumBase UC 头显（xvfb）→ 登录（Livewire + Turnstile 自渲染取票）→
    **清空购物车** → 加购 → 勾 ToS → 点 Checkout → 回 `/services` 核验服务真建出来（判据只看这个）。
-3. **汇报腿**：每 3 天（北京 09:00）推一条现状（库存 + 账号能否登录 + `/services` 列表），
+3. **汇报腿**：每 3 天（北京 09:00）推一条现状（库存 + 账号能否登录 + `/services` 列表 + 各自到期日），
    脚本内门控，不需要第二条腿。
+4. **续期腿**：每天北京 09:00 顺带跑一次（和汇报腿同一个 tick）—— 读每个服务的 `Renews on`，
+   **距到期 ≤ `RENEW_WINDOW_DAYS`(16) 天**才去点 Renew（Paymenter 的 `Renew in N Days` 是到窗口才解锁的倒计时，
+   窗口没开时点了没反应，这是正常的，不告警）；点了之后核对日期是否真的往后走。
+   剩 ≤ `RENEW_URGENT_DAYS`(3) 天还续不上 → 告警。`input: renew` 可手动强制跑。
 
 ## Paymenter 下单实测要点（2026-12-13 在 bot 免费层跑通，开出 Free Tier #366）
 
