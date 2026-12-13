@@ -1,51 +1,59 @@
 #!/usr/bin/env python3
-"""GuppyNodes 免费 Guppy Tier (Free) 补货监控 + 有货自动下单。
+"""GuppyNodes 免费 Guppy Tier (Free) 补货监控 + 有货自动下单 + 每 3 天汇报。
 
 站点：https://billing.guppynodes.com/products/minecraft-free/guppy-tier-free
-架构（两条腿，省钱）：
-  1) 纯 HTTP 探库存（无浏览器，秒级）—— 页面出现 "out of stock" 就是没货，静默退出。
-  2) 有货才拉起 SeleniumBase UC 头显（xvfb）：登录（Livewire + Turnstile）→ 加购 → checkout 下单
-     → 回 /services 核验实例是否真的建出来（判据只看这个，不看 HTTP 200）。
 
-前置（一次性）：该账号必须已绑 Discord（checkout 前有 "verify with Discord" 硬闸，
-一次绑定永久记住）。未绑时本脚本会告警提醒，不会静默失败。
+三条腿：
+  1) 纯 HTTP 探库存（无浏览器，秒级）。页面出现 "out of stock" = 没货。
+  2) 有货才拉起 SeleniumBase UC 头显（xvfb）：登录（Livewire + Turnstile）→ 清空购物车
+     → 加购 → 勾 ToS → 点 Checkout → 回 /services 核验实例真的建出来（判据只看这个）。
+  3) 汇报腿：每 3 天（北京 09:00）推一条现状（库存 + 账号能否登录 + 现有服务列表）。
 
-通知纪律（cron 腿）：
-  - 没货            → 静默
-  - 有货但下单失败   → 告警（含截图路径 + 页面文本）
-  - 下单成功         → 告警（含实例名/规格）
-  - Discord 未绑     → 告警
-手动触发（source=manual）时，除“没货”外都会推一条结果。
+前置（一次性）：账号必须已绑 Discord —— Paymenter 免费产品 checkout 前有
+"verify with Discord" 硬闸，一次绑定永久记住。未绑时本脚本告警，不静默失败。
+
+Paymenter 下单实测要点（2026-12-13 在 Discord bot 免费层上跑通，开出 Free Tier #366）：
+  - 点 Add to cart 后落在 **/cart**，不是 /checkout
+  - **没有单独的填表页**：勾 ToS → 点 Checkout 就是最终提交，成功后跳 /services/<id>
+  - **`element.click()` 会被 Livewire 吞掉**（URL 不变、零报错）→ 必须用 CDP 真鼠标事件
+  - Checkout 前先清空购物车，避免重复条目叠成多份
+
+通知纪律：
+  - 没货且非汇报日 → 静默
+  - 有货下单成功 / 失败 / Discord 未绑 / 探测异常 → 告警
+  - 每 3 天北京 09:00 → 汇报一条（脚本内门控，不需要第二条腿）
 
 环境变量：
   GUPPY_EMAIL / GUPPY_PASSWORD   必填
-  GUPPY_SERVER_NAME              可选，下单时的服务名，默认 btpp05-guppy
-  TG_BOT_TOKEN / TG_CHAT_ID      可选，告警推送（用 @btppnode_bot；DM 一般不带 thread）
+  TG_BOT_TOKEN / TG_CHAT_ID      告警推送（@btppnode_bot → DM）
   TG_THREAD_ID                   可选
-  INPUT_SOURCE                   cron = 定时腿（无事静默），其他 = 手动
-  CHROME_BIN                     可选，指定 chrome 路径（本机 arm64 用）
-  LOCAL_PROXY                    可选，如 http://127.0.0.1:18080（Turnstile 过不去时挂住宅出口）
+  INPUT_SOURCE                   cron = 定时腿（没货静默）；report = 强制汇报；manual = 手动
+  CHROME_BIN                     可选，本机 arm64 必给（snap chromium 在 xvfb 下起不来）
+  LOCAL_PROXY                    可选，如 http://127.0.0.1:18080
 """
 import json
 import os
+import random
 import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-PRODUCT_URL = ("https://billing.guppynodes.com/products/minecraft-free/guppy-tier-free")
+PRODUCT_URL = "https://billing.guppynodes.com/products/minecraft-free/guppy-tier-free"
+CART_URL = "https://billing.guppynodes.com/cart"
 BASE = "https://billing.guppynodes.com"
 LOGIN_URL = BASE + "/login"
 SERVICES_URL = BASE + "/services"
 SITEKEY = "0x4AAAAAACKtLmSN8XKtjB_t"
+PRODUCT_NAME_RE = r"guppy\s*tier"
+REPORT_HOUR_BJ = 9          # 腿是整点 UTC 跑的：09 BJ = 01 UTC
 
 REPO_URL = "https://github.com/btpp03/guppy-restock-order"
 EMAIL = os.environ.get("GUPPY_EMAIL", "").strip()
 PW = os.environ.get("GUPPY_PASSWORD", "").strip()
-SERVER_NAME = (os.environ.get("GUPPY_SERVER_NAME", "btpp05-guppy").strip()
-               or "btpp05-guppy")
 SOURCE = (os.environ.get("INPUT_SOURCE", "manual") or "manual").strip()
 CHROME_BIN = os.environ.get("CHROME_BIN", "").strip()
 LOCAL_PROXY = os.environ.get("LOCAL_PROXY", "").strip()
@@ -59,21 +67,19 @@ def log(*a):
     print(datetime.now(BJ).strftime("%H:%M:%S"), *a, flush=True)
 
 
-def tg(text, force=False):
+def tg(text):
     tok = os.environ.get("TG_BOT_TOKEN", "").strip()
     chat = os.environ.get("TG_CHAT_ID", "").strip()
     if not (tok and chat):
-        log("tg skipped (no creds)")
+        log("tg skipped (no creds) | text=", text[:300])
         return
-    if SOURCE == "cron" and not force:
-        pass  # cron 腿的静默由调用方控制，这里照发
     payload = {"chat_id": chat, "text": text, "disable_web_page_preview": True}
     th = os.environ.get("TG_THREAD_ID", "").strip()
     if th:
         payload["message_thread_id"] = int(th)
     req = urllib.request.Request("https://api.telegram.org/bot%s/sendMessage" % tok,
-                                data=json.dumps(payload).encode(),
-                                headers={"Content-Type": "application/json"})
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             log("tg ok", r.status)
@@ -81,10 +87,16 @@ def tg(text, force=False):
         log("tg failed:", exc)
 
 
-# ────────────────────────── 第 1 条腿：纯 HTTP 探库存 ──────────────────────────
+def report_day():
+    """每 3 天一次：北京 09:00 且年积日是 3 的倍数。"""
+    n = datetime.now(BJ)
+    return n.hour == REPORT_HOUR_BJ and (n.timetuple().tm_yday % 3 == 0)
+
+
+# ──────────────────── 腿 1：纯 HTTP 探库存 ────────────────────
 
 def stock_state():
-    """返回 (in_stock, note)。页面出现 'out of stock' 即没货；再要求有 Add to cart。"""
+    """返回 (in_stock, note)。页面出现 'out of stock' 即没货。"""
     req = urllib.request.Request(PRODUCT_URL, headers={"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=40) as r:
@@ -94,15 +106,12 @@ def stock_state():
     low = html.lower()
     if "out of stock" in low:
         return False, "out of stock"
-    has_cart = bool(re.search(r"add to cart", low))
-    if "in stock" in low and has_cart:
+    if "add to cart" in low:
         return True, "in stock + Add to cart"
-    if has_cart:
-        return True, "Add to cart present (未见 out of stock)"
-    return None, "状态不明（既无 out of stock 也无 Add to cart）—— 可能被 CF 盾拦了"
+    return None, "状态不明（无 out of stock 也无 Add to cart）—— 可能被 CF 盾拦了"
 
 
-# ────────────────────────── 第 2 条腿：UC 头显下单 ──────────────────────────
+# ──────────────────── 腿 2：UC 头显下单 ────────────────────
 
 JS_HELPERS = r"""
 function lwRoot(el){ var n = el; while(n){ if(n.getAttribute && n.getAttribute('wire:id')) return n; n = n.parentElement; } return null; }
@@ -191,98 +200,49 @@ DUMP_JS = r"""
 var main = document.querySelector('main') || document.body;
 return JSON.stringify({
   url: location.href,
-  txt: (main.innerText||'').replace(/\n{2,}/g,'\n').slice(0,1200),
-  inputs: [...document.querySelectorAll('input,select,textarea')].map(function(e){
-    return {id:e.id, name:e.name, type:e.type, req:!!e.required, ph:e.placeholder||'', val:(e.value||'').slice(0,40)};
-  }),
+  txt: (main.innerText||'').replace(/\n{2,}/g,'\n').slice(0,1000),
   btns: [...document.querySelectorAll('button, a[href]')].map(function(e){
     var t=(e.innerText||'').replace(/\s+/g,' ').trim();
-    return t ? (e.tagName==='A' ? 'A:'+t+' -> '+(e.getAttribute('href')||'') : 'B:'+t+':'+e.type) : null;
+    return t ? (e.tagName==='A' ? 'A:'+t : 'B:'+t) : null;
   }).filter(Boolean).slice(0,40)
 });
-"""
-
-# 有货时：点 Add to cart（a 或 button 都试），兜底直接走 /checkout
-ADD_CART_JS = r"""
-var el = Array.from(document.querySelectorAll('a,button')).find(function(x){
-  return /add to cart|order now|get started/i.test((x.innerText||''));
-});
-if(el){ el.scrollIntoView({block:'center'}); el.click(); return 'clicked:' + (el.innerText||'').trim(); }
-return 'nobtn';
-"""
-
-# checkout 页：填空的必填项 + 勾必选同意框 + 点最终提交
-CHECKOUT_JS = JS_HELPERS + r"""
-var c = arguments[0];
-var filled = [];
-var inputs = [...document.querySelectorAll('input,select,textarea')];
-for (var i=0;i<inputs.length;i++){
-  var e = inputs[i];
-  if (e.type === 'hidden' || e.disabled) continue;
-  if (e.type === 'checkbox' || e.type === 'radio') continue;
-  if (e.name === 'cf-turnstile-response') continue;
-  if ((e.value||'').trim()) continue;
-  var v = '';
-  if (/name|first/i.test(e.name||e.id||'')) v = c.name;
-  if (/last|surname/i.test(e.name||e.id||'')) v = c.name;
-  if (/email/i.test(e.name||e.id||'')) v = c.email;
-  if (/address|street|line1/i.test(e.name||e.id||'')) v = c.addr;
-  if (/city|town/i.test(e.name||e.id||'')) v = c.city;
-  if (/zip|postal/i.test(e.name||e.id||'')) v = c.zip;
-  if (/phone|mobile/i.test(e.name||e.id||'')) v = c.phone;
-  if (/country/i.test(e.name||e.id||'')) v = e.options && e.options.length ? e.options[1].value : 'US';
-  if (!v && e.tagName === 'SELECT'){
-    v = e.options && e.options.length ? e.options[Math.min(1, e.options.length-1)].value : '';
-  }
-  if (!v) continue;
-  if (e.tagName === 'SELECT'){
-    e.value = v; e.dispatchEvent(new Event('change',{bubbles:true})); filled.push(e.name+':sel');
-  } else {
-    setVal(e, v); filled.push((e.name||e.id)+'='+v.slice(0,12));
-  }
-}
-var checks = [...document.querySelectorAll('input[type=checkbox]')].filter(function(e){ return e.required || /tos|terms|agree/i.test(e.name||e.id||''); });
-checks.forEach(function(e){ if(!e.checked){ e.click(); } });
-return JSON.stringify({filled: filled, checks: checks.length, url: location.href});
-"""
-
-FINAL_SUBMIT_JS = r"""
-var cands = [...document.querySelectorAll('button,a')].filter(function(x){
-  var t=(x.innerText||'').replace(/\s+/g,' ').trim();
-  return /^(complete order|place order|pay now|checkout|confirm order|order now|pay|complete)$/i.test(t);
-});
-if(!cands.length){
-  cands = [...document.querySelectorAll('button')].filter(function(x){
-    return /complete|place order|pay|confirm/i.test(x.innerText||'');
-  });
-}
-if(!cands.length) return 'nobtn';
-var b = cands[0];
-b.scrollIntoView({block:'center'});
-b.click();
-return 'clicked:' + (b.innerText||'').replace(/\s+/g,' ').trim();
 """
 
 SERVICES_JS = r"""
 var main = document.querySelector('main') || document.body;
 return JSON.stringify({
   url: location.href,
-  txt: (main.innerText||'').replace(/\n{2,}/g,'\n').slice(0,900),
-  rows: [...document.querySelectorAll('table tbody tr, [class*="service"] a')].map(function(e){
-    return (e.innerText||'').replace(/\s+/g,' ').trim().slice(0,120);
-  }).filter(Boolean).slice(0,10)
+  txt: (main.innerText||'').replace(/\n{2,}/g,'\n').slice(0,900)
 });
 """
 
+# 取元素中心坐标（滚到视口中间）——给 CDP 真鼠标点击用
+RECT_JS = r"""
+var e = (%s);
+if(!e) return null;
+e.scrollIntoView({block:'center'});
+var r = e.getBoundingClientRect();
+return JSON.stringify({x: r.x + Math.min(r.width/2, 60), y: r.y + r.height/2});
+"""
+
+FIND_ADD_CART = ("[...document.querySelectorAll('a,button')]"
+                 ".find(function(x){ return /add to cart|order now/i.test(x.innerText||''); })")
+FIND_REMOVE = ("[...document.querySelectorAll('button')]"
+               ".find(function(b){ return /^remove$/i.test((b.innerText||'').trim()); })")
+FIND_CHECKOUT = ("[...document.querySelectorAll('button')]"
+                 ".find(function(b){ return /^checkout$/i.test((b.innerText||'').trim()); })")
+FIND_TOS = "document.querySelector('#tos')"
+
 
 def _driver():
+    """本机 arm64 需给 CHROME_BIN（snap chromium 在 xvfb 下起不来 → 'cannot connect to chrome'）。"""
     from seleniumbase import Driver
     kw = dict(uc=True, headless=False, browser="chrome",
-              no_sandbox=True, disable_gpu=True)
+              no_sandbox=True, disable_gpu=True,
+              port=random.randint(22000, 29000))   # 别用默认 9222，避免残留进程撞端口
     if CHROME_BIN:
         kw["binary_location"] = CHROME_BIN
         try:
-            import subprocess
             out = subprocess.check_output([CHROME_BIN, "--version"]).decode("utf-8", "replace")
             kw["driver_version"] = out.strip().split()[-1].split(".")[0]
         except Exception:
@@ -306,6 +266,24 @@ def jsnav(d, url, wait=6):
         except Exception:
             pass
         time.sleep(1)
+
+
+def mouse_click_finder(d, finder, label=""):
+    """真鼠标事件点元素：.click() 会被 Livewire 吞掉（URL 不变、零报错）。"""
+    try:
+        raw = d.execute_script(RECT_JS % finder)
+    except Exception as exc:
+        return "rect-err %s" % str(exc)[:80]
+    if not raw:
+        return "notfound"
+    box = json.loads(raw)
+    for t, b, c in (("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 0)):
+        d.execute_cdp_cmd("Input.dispatchMouseEvent",
+                          {"type": t, "x": int(box["x"]), "y": int(box["y"]),
+                           "button": b, "clickCount": c})
+        time.sleep(0.15)
+    log("  click %s %.0f,%.0f" % (label, box["x"], box["y"]))
+    return "clicked"
 
 
 def solve_token(d):
@@ -357,6 +335,39 @@ def login(d):
     return True, d.current_url
 
 
+def service_lines(d):
+    """读 /services 列表，返回服务条目（丢掉 "Every month - Renews in" / "4 weeks" 这类 UI 碎片）。"""
+    jsnav(d, SERVICES_URL)
+    svc = json.loads(d.execute_script(SERVICES_JS) or "{}")
+    txt = svc.get("txt") or ""
+    if re.search(r"no services found", txt, re.I):
+        return []
+    out = []
+    for line in txt.splitlines():
+        s = line.strip()
+        if not s or s.lower() == "services":
+            continue
+        if re.match(r"^\d+\s+(day|week|month|year)s?$", s, re.I):      # "4 weeks"
+            continue
+        if re.match(r"^(every|renews|status|actions|view|cancel|product details"
+                    r"|name|price|billing|manage)", s, re.I):
+            continue
+        if re.match(r"^[\-\d\s%€$.]+$", s):
+            continue
+        out.append(s)
+    return out[:10]
+
+
+def clear_cart(d):
+    """Checkout 前清空购物车，避免重复条目叠成多份。"""
+    jsnav(d, CART_URL)
+    for _ in range(6):
+        if not d.execute_script("return !!( " + FIND_REMOVE + " );"):
+            break
+        mouse_click_finder(d, FIND_REMOVE, "remove")
+        time.sleep(4)
+
+
 def place_order():
     """返回 (ok, detail, screenshot_path)。"""
     d = _driver()
@@ -366,51 +377,54 @@ def place_order():
             d.save_screenshot(SHOT)
             return False, info, SHOT
 
+        before = service_lines(d)
+        log("services before:", before)
+
+        clear_cart(d)
+
         jsnav(d, PRODUCT_URL)
         dump = json.loads(d.execute_script(DUMP_JS) or "{}")
-        log("product page:", dump.get("txt", "")[:300])
         if "out of stock" in (dump.get("txt") or "").lower():
             return False, "复探时已无货（瞬间被抢）", ""
-
-        log("add to cart:", d.execute_script(ADD_CART_JS))
-        time.sleep(6)
-        cur = d.current_url
-        log("after add to cart:", cur)
-        if "/discord/integration/gate" in cur:
+        log("add to cart:", mouse_click_finder(d, FIND_ADD_CART, "add2cart"))
+        time.sleep(7)
+        log("after add2cart:", d.current_url)
+        if "/discord/integration/gate" in d.current_url:
             d.save_screenshot(SHOT)
-            return False, "卡在 Discord 绑定门（该账号还没绑 Discord，需人工绑一次）", SHOT
+            return False, "卡在 Discord 绑定门（账号未绑 Discord，需人工绑一次）", SHOT
 
-        # 若没自动跳 /checkout，兜底直接走
-        if "/checkout" not in d.current_url:
-            jsnav(d, PRODUCT_URL.rstrip("/") + "/checkout")
-        log("checkout dump:", d.execute_script(DUMP_JS))
+        jsnav(d, CART_URL)
+        log("cart dump:", d.execute_script(DUMP_JS))
+        if not d.execute_script("return !!( " + FIND_CHECKOUT + " );"):
+            d.save_screenshot(SHOT)
+            return False, "购物车里没有 Checkout 按钮（加购没成功）", SHOT
 
-        log("fill checkout:", d.execute_script(CHECKOUT_JS, {
-            "name": "btpp", "email": EMAIL, "addr": "1 Main St",
-            "city": "Beijing", "zip": "100000", "phone": "13800000000"}))
-        time.sleep(2)
-        log("final submit:", d.execute_script(FINAL_SUBMIT_JS))
+        if d.execute_script("var e=document.querySelector('#tos'); return e? e.checked : null;") is False:
+            mouse_click_finder(d, FIND_TOS, "tos")
+            time.sleep(3)
+        log("tos checked:", d.execute_script(
+            "var e=document.querySelector('#tos'); return e? e.checked : null;"))
 
+        mouse_click_finder(d, FIND_CHECKOUT, "checkout")
         for _ in range(25):
             time.sleep(1)
-            if "/checkout" not in d.current_url:
+            if CART_URL not in d.current_url:
                 break
-        time.sleep(3)
-        log("after submit:", d.current_url)
-        after = json.loads(d.execute_script(DUMP_JS) or "{}")
-        log("after txt:", (after.get("txt") or "")[:400])
+        time.sleep(4)
+        log("after checkout:", d.current_url)
+        after_txt = (json.loads(d.execute_script(DUMP_JS) or "{}").get("txt") or "")
+        log("after txt:", after_txt[:300])
 
-        # 判据：/services 里能看到服务
-        jsnav(d, SERVICES_URL)
-        svc = json.loads(d.execute_script(SERVICES_JS) or "{}")
-        log("services:", json.dumps(svc, ensure_ascii=False)[:600])
-        txt = (svc.get("txt") or "")
-        if re.search(r"no services|no active services|0 services", txt, re.I) and not svc.get("rows"):
-            d.save_screenshot(SHOT)
-            return False, "提交后 /services 仍为空（订单可能未落）| url=%s | %s" % (
-                after.get("url"), (after.get("txt") or "")[:200]), SHOT
-        return True, "下单成功 | /services 有服务 | url=%s | %s" % (
-            svc.get("url"), json.dumps(svc.get("rows"), ensure_ascii=False)[:300]), ""
+        after = service_lines(d)
+        log("services after:", after)
+        hit = [x for x in after if re.search(PRODUCT_NAME_RE, x, re.I)]
+        if hit:
+            return True, "下单成功 | 服务: %s" % hit[0], ""
+        if len(after) > len(before):
+            return True, "服务数增加 %d→%d | %s" % (len(before), len(after), after), ""
+        d.save_screenshot(SHOT)
+        return False, ("提交后 /services 未见新服务 | url=%s | %s"
+                       % (d.current_url, after_txt[:200])), SHOT
     finally:
         try:
             d.quit()
@@ -418,24 +432,64 @@ def place_order():
             pass
 
 
-# ────────────────────────── 主流程 ──────────────────────────
+# ──────────────────── 腿 3：每 3 天汇报 ────────────────────
+
+def build_report():
+    """汇报文案（会真登录一次去读服务列表）。"""
+    in_stock, note = stock_state()
+    if in_stock:
+        stock_line = "🟢 有货！"
+    elif in_stock is False:
+        stock_line = "⚪ 无货（%s）" % note
+    else:
+        stock_line = "⚠️ 探测异常：%s" % note
+    lines = ["📋 GuppyNodes 三天一览 | %s" % datetime.now(BJ).strftime("%F %H:%M"),
+             "· 库存：%s" % stock_line]
+    try:
+        d = _driver()
+        try:
+            ok, info = login(d)
+            if ok:
+                svc = service_lines(d)
+                lines.append("· 账号：✅ 登录 OK，/services 共 %d 项" % len(svc))
+                for s in svc[:6]:
+                    lines.append("   - %s" % s[:60])
+            else:
+                lines.append("· 账号：❌ %s" % info)
+        finally:
+            try:
+                d.quit()
+            except Exception:
+                pass
+    except Exception as exc:
+        lines.append("· 账号：❌ 浏览器起不来：%s" % str(exc)[:120])
+    lines.append("· 监控：每小时跳一次，有货即自动下单；本汇报每 3 天一条")
+    lines.append(REPO_URL)
+    return "\n".join(lines)
+
+
+# ──────────────────────── 主流程 ────────────────────────
 
 def main():
     if not EMAIL or not PW:
         log("FATAL: GUPPY_EMAIL / GUPPY_PASSWORD 未配置")
         return 2
 
+    do_report = (SOURCE == "report") or (SOURCE == "cron" and report_day())
     in_stock, note = stock_state()
-    log("stock:", in_stock, "|", note)
+    log("stock:", in_stock, "|", note, "| report:", do_report)
 
     if in_stock is False:
-        log("no stock -> silent")
-        if SOURCE != "cron":
-            tg("ℹ️ GuppyNodes 补货监控 | 仍无货（%s）| 来源:%s | %s" % (note, SOURCE, REPO_URL))
+        if do_report:
+            log("no stock -> report only")
+            tg(build_report())
+        elif SOURCE == "manual":
+            tg("ℹ️ GuppyNodes | 仍无货（%s）| 来源:%s | %s" % (note, SOURCE, REPO_URL))
+        else:
+            log("no stock -> silent")
         return 0
 
     if in_stock is None:
-        # 状态不明：可能被盾拦，告警（cron 也告警，因为可能是真的探测被拦）
         tg("⚠️ GuppyNodes 补货监控 | 库存探测异常：%s | 来源:%s | %s"
            % (note, SOURCE, REPO_URL))
         return 1
@@ -443,11 +497,11 @@ def main():
     log("IN STOCK -> 下单流程")
     ok, detail, shot = place_order()
     if ok:
-        tg("✅ GuppyNodes 拿到来货！免费 Guppy Tier 已下单 | %s | 服务名 %s | 来源:%s | %s"
-           % (detail[:220], SERVER_NAME, SOURCE, REPO_URL), force=True)
+        tg("✅ GuppyNodes 来货了！免费 Guppy Tier 已下单 | %s | 来源:%s | %s"
+           % (detail[:240], SOURCE, REPO_URL))
         return 0
     tg("❌ GuppyNodes 补货但下单未成功 | %s | 来源:%s | 截图:%s | %s"
-       % (detail[:300], SOURCE, shot or "-", REPO_URL), force=True)
+       % (detail[:300], SOURCE, shot or "-", REPO_URL))
     return 1
 
 
