@@ -1,0 +1,60 @@
+name: guppy-restock-order
+
+# GuppyNodes 免费 Guppy Tier (Free) 补货监控：没货静默，有货自动下单并推 TG。
+#
+# 唯一的定时器是 cron-job.org 外部腿（本账号 GA 原生 schedule 不 fire），
+# 所以这里故意不写 on: schedule，避免停腿后还有第二条腿在跑。
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'cron 腿填 cron（没货静默）；手动触发留空（推结果）'
+        required: false
+        default: 'manual'
+
+concurrency:
+  group: guppy-restock-order
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  restock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: deps
+        run: |
+          pip install seleniumbase
+          google-chrome --version || true
+
+      - name: 探库存 + 有货下单
+        env:
+          GUPPY_EMAIL: ${{ secrets.GUPPY_EMAIL }}
+          GUPPY_PASSWORD: ${{ secrets.GUPPY_PASSWORD }}
+          GUPPY_SERVER_NAME: ${{ secrets.GUPPY_SERVER_NAME }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+          INPUT_SOURCE: ${{ github.event.inputs.source }}
+        run: xvfb-run -a python3 order.py
+
+      - name: 失败时留截图
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guppy-restock-shot
+          path: /tmp/guppy_restock.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: run 摘要
+        if: always()
+        run: echo "- $(date -u '+%F %T UTC') guppy restock check done" >> "$GITHUB_STEP_SUMMARY"
